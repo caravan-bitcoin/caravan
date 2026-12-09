@@ -284,16 +284,34 @@ If you would like to develop @caravan/wallets locally while also developing an a
 
 Now when you start up your app, whatever bundler you're using (Vite, Webpack, etc.) should compile this package as well.
 
-### Developing against local Trezor connect
+### Trezor Suite requirement
 
-If for some reason you need to use a [local instance of Trezor Connect](https://wiki.trezor.io/Developers_guide:Running_Trezor_Connect_on_localhost)
-The module that @caravan/wallets uses to connect will need to be initialized
-with a custom `connectSrc` option. To enable this automatically, make sure
-to start the process that @caravan/wallets is running in with the `TREZOR_DEV`
+@caravan/wallets uses Trezor Connect 10, which routes every device call
+through Trezor Suite. Users need either the Trezor Suite desktop app
+(26.7.2 or later) running, or a Chromium-based browser for the Trezor Suite
+Web popup. Firefox and Safari users must use Trezor Suite desktop. The
+standalone Trezor Bridge is no longer supported.
+
+Connect talks to Suite desktop over a WebSocket on `ws://127.0.0.1:21335`,
+so a Content Security Policy must allow that origin in `connect-src`.
+Otherwise it opens Suite Web (`https://suite.trezor.io`) in a popup and
+communicates with it via a hidden bootstrap iframe on
+`https://suite.trezor.io`, so a Content Security Policy must also allow
+`https://suite.trezor.io` in `frame-src`. A `Cross-Origin-Opener-Policy` of
+`same-origin` breaks the Suite Web popup; use `same-origin-allow-popups` or
+leave it unset.
+Chrome may also prompt the user for local network access the first time a
+Trezor interaction runs. If the user blocks it, @caravan/wallets falls back
+to Trezor Suite Web.
+
+### Developing against a regtest Trezor
+
+Start the process that @caravan/wallets is running in with the `TREZOR_DEV`
 environment variable set to `true` (e.g. `TREZOR_DEV=true npm run start`).
-
-Currently this will tell the Trezor interaction to access connect at `https://localhost:8088`
-which is the default. Custom ports not currently supported.
+This makes Trezor interactions use the `regtest` coin and point signing at a
+local Blockbook instance (`TREZOR_BLOCKBOOK_URL`, defaulting to port 3035 on
+the current hostname). There is no longer a local Trezor Connect instance to
+configure: calls go through Trezor Suite as above.
 
 ### DirectInteraction classes
 

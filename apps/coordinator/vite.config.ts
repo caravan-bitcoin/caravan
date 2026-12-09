@@ -51,7 +51,6 @@ export default defineConfig({
     ),
     __APP_VERSION__: JSON.stringify(process.env.npm_package_version),
     "process.env.TREZOR_DEV": process.env.TREZOR_DEV,
-    "process.env.TREZOR_CONNECT_URL": process.env.TREZOR_CONNECT_URL,
     "process.env.TREZOR_BLOCKBOOK_URL": process.env.TREZOR_BLOCKBOOK_URL,
   },
   optimizeDeps: {

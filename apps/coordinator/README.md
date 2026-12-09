@@ -119,8 +119,8 @@ for some tutorial videos.
 Caravan can connect to several different hardware wallets and key
 management software.
 
-- [Trezor One](https://shop.trezor.io/product/trezor-one-white) (installing the Trezor Bridge is required to interact with a Trezor device)
-- [Trezor Model T](https://shop.trezor.io/product/trezor-model-t) (installing the Trezor Bridge is required to interact with a Trezor device)
+- [Trezor One](https://shop.trezor.io/product/trezor-one-white) (requires Trezor Suite desktop 26.7.2+, or Trezor Suite Web in a Chromium-based browser)
+- [Trezor Model T](https://shop.trezor.io/product/trezor-model-t) (requires Trezor Suite desktop 26.7.2+, or Trezor Suite Web in a Chromium-based browser)
 
 - [Ledger Nano S](https://www.ledger.com/products/ledger-nano-s)
 - [Ledger Nano X](https://www.ledger.com/products/ledger-nano-x)

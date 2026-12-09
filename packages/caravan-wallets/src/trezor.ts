@@ -44,17 +44,7 @@ import {
 } from "@caravan/bitcoin";
 import type { SignMessageResult } from "@caravan/messages";
 import { translatePSBT } from "@caravan/psbt";
-import {
-  GetPublicKey,
-  HDNodeResponse,
-  getPublicKey,
-} from "@trezor/connect/lib/types/api/getPublicKey";
-import TrezorConnectDefault, {
-  Params,
-  BundledParams,
-  TrezorConnect as TrezorConnectType,
-  TrezorConnect,
-} from "@trezor/connect-web";
+import TrezorConnectDefault from "@trezor/connect-web";
 import { BigNumber } from "bignumber.js";
 import { ECPair, payments, Payment } from "bitcoinjs-lib";
 
@@ -78,6 +68,18 @@ import {
  * the exports.default value and instead falls back to the tsbuild.__exportStar exports. When
  * this happens we need to pull the `TrezorConnect` object from the default property of the module.
  */
+type TrezorConnectType = typeof TrezorConnectDefault;
+
+type TrezorConnectParams = [(...args: any[]) => any, Record<string, any>];
+
+type TrezorHDNode = {
+  serializedPath: string;
+  publicKey: string;
+  xpub: string;
+  fingerprint: number;
+  descriptor?: string;
+};
+
 let TrezorConnect: TrezorConnectType & { default?: TrezorConnectType } =
   TrezorConnectDefault;
 
@@ -118,18 +120,11 @@ export const TREZOR_PUSH_AND_HOLD_BUTTON = "trezor_push_and_hold_button";
 // eslint-disable-next-line no-process-env
 const env_variables = { ...process.env }; // Accessing directly does not appear to work, let's make a copy
 
-const ENV_TREZOR_CONNECT_URL =
-  env_variables.TREZOR_CONNECT_URL ||
-  env_variables.REACT_APP_TREZOR_CONNECT_URL ||
-  env_variables.VITE_TREZOR_CONNECT_URL;
 const ENV_TREZOR_BLOCKBOOK_URL =
   env_variables.TREZOR_BLOCKBOOK_URL ||
   env_variables.REACT_APP_TREZOR_BLOCKBOOK_URL ||
   env_variables.VITE_TREZOR_BLOCKBOOK_URL;
 
-const TREZOR_CONNECT_URL =
-  ENV_TREZOR_CONNECT_URL ||
-  (typeof window === "undefined" ? "" : "https://connect.trezor.io/9.6.0/");
 const TREZOR_BLOCKBOOK_URL =
   ENV_TREZOR_BLOCKBOOK_URL ||
   (typeof window === "undefined"
@@ -143,25 +138,58 @@ const TREZOR_DEV =
 
 const TREZOR_APP_NAME = env_variables.TREZOR_APP_NAME || "Caravan";
 
-try {
-  TrezorConnect.init({
-    connectSrc: TREZOR_DEV
-      ? TREZOR_CONNECT_URL
-      : "https://connect.trezor.io/9.6.0/", // pinning to this connect version to avoid backwards incompatible changes
-    coreMode: "auto", // default value still required to enable WebUSB support
-    lazyLoad: true, // this param prevents iframe injection until a TrezorConnect.method is called
-    manifest: {
+let trezorConnectInit: Promise<void> | null = null;
+
+/**
+ * Initializes TrezorConnect on first use rather than at import time:
+ * `init` immediately opens a WebSocket to Trezor Suite desktop on
+ * localhost, which can trigger the browser's local network access
+ * prompt for users who never touch a Trezor. A failed init is retried
+ * on the next interaction.
+ */
+function initTrezorConnect(): Promise<void> {
+  if (!trezorConnectInit) {
+    const manifest = {
       appName: TREZOR_APP_NAME,
       email: "help@unchained.com",
       appUrl: "https://github.com/caravan-bitcoin/caravan",
-    },
-  });
-} catch (e) {
-  // We hit this if we run this code outside of a browser, for example
-  // during unit testing.
-  if (env_variables.NODE_ENV !== "test") {
-    console.error("Unable to call TrezorConnect.manifest.");
+    };
+    // "auto" uses Trezor Suite desktop when it is running and falls back
+    // to the Trezor Suite Web popup, but only when Suite desktop is
+    // unreachable. If the user blocked the browser's local network access
+    // prompt, Connect fails instead, so retry with Suite Web only.
+    trezorConnectInit = TrezorConnect.init({ coreMode: "auto", manifest })
+      .catch((e) => {
+        if (e?.code !== "Browser_LocalNetworkPermissionMissing") {
+          throw e;
+        }
+        return TrezorConnect.init({ coreMode: "suite-web", manifest });
+      })
+      .catch((e) => {
+        trezorConnectInit = null;
+        throw e;
+      });
   }
+  return trezorConnectInit;
+}
+
+/**
+ * Calls a TrezorConnect method, throwing if the response is
+ * unsuccessful. The thrown error carries the TrezorConnect error
+ * `code` (e.g. `Browser_LocalNetworkPermissionMissing`).
+ */
+async function callTrezorConnect(method, params) {
+  await initTrezorConnect();
+  const result = await method(params);
+  if (!result.success) {
+    const message =
+      result.error?.message || result.error?.code || "TrezorConnect call failed";
+    throw Object.assign(
+      new Error(message),
+      result.error?.code ? { code: result.error.code } : {},
+    );
+  }
+  return result.payload;
 }
 
 /**
@@ -243,8 +271,8 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
 
   /**
    * Default messages are added asking the user to plug in their
-   * Trezor device (`device.connect`) and about the TrezorConnect
-   * popups (`trezor.connect.generic`).
+   * Trezor device (`device.connect`) and about approving the request
+   * in Trezor Suite (`trezor.connect.generic`).
    *
    * Subclasses should override this method and add their own messages
    * (don't forget to call `super()`).
@@ -271,7 +299,7 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
     messages.push({
       state: ACTIVE,
       level: INFO,
-      text: "Your browser should now open a new window to Trezor Connect. Ensure you have enabled popups for this site.",
+      text: "Approve the request in Trezor Suite. If the Trezor Suite desktop app is not running, your browser will open Trezor Suite Web in a new window. Ensure you have enabled popups for this site.",
       code: "trezor.connect.generic",
     });
 
@@ -281,6 +309,8 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
   /**
    * Awaits the call of `this.method`, passing in the output of
    * `this.params()`.
+   *
+   * Initializes TrezorConnect on the first call.
    *
    * If the call returns but is unsuccessful (`result.success`) is
    * false, will throw the returned error message.  If some other
@@ -292,7 +322,12 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
   async run() {
     const [method, params] = this.connectParams();
 
+    if (typeof method !== "function") {
+      throw new Error("TrezorConnect method is not a function");
+    }
+
     if (TREZOR_DEV && method === TrezorConnect.signTransaction) {
+      await initTrezorConnect();
       await TrezorConnect.blockchainSetCustomBackend({
         coin: "regtest",
         blockchainLink: {
@@ -302,15 +337,7 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
       });
     }
 
-    if (typeof method === "function") {
-      const result = await method(params);
-      if (!result.success) {
-        throw new Error(result.payload.error);
-      }
-      return this.parsePayload(result.payload);
-    } else {
-      throw new Error("TrezorConnect method is not a function");
-    }
+    return this.parsePayload(await callTrezorConnect(method, params));
   }
 
   /**
@@ -324,7 +351,7 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
    *
    * By default, the function passed just throws an error.
    */
-  connectParams() {
+  connectParams(): TrezorConnectParams {
     return [
       () => {
         throw new Error(
@@ -385,7 +412,7 @@ export class TrezorGetMetadata extends TrezorInteraction {
    *
    * See {@link https://github.com/trezor/connect/blob/v8/src/js/core/methods/GetFeatures.js}.
    */
-  connectParams() {
+  connectParams(): TrezorConnectParams {
     return [TrezorConnect.getFeatures, {}];
   }
 
@@ -523,7 +550,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
     messages.push({
       state: ACTIVE,
       level: INFO,
-      text: "Confirm in the Trezor Connect window that you want to 'Export public key'. You may be prompted to enter your PIN.",
+      text: "Confirm in Trezor Suite that you want to export the public key. You may be prompted to enter your PIN.",
       code: "trezor.connect.export_hdnode",
     });
 
@@ -533,7 +560,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
   /**
    * See {@link https://github.com/trezor/connect/blob/v8/docs/methods/getPublicKey.md}.
    */
-  connectParams(): [typeof getPublicKey, Params<any>] {
+  connectParams(): TrezorConnectParams {
     return [
       TrezorConnect.getPublicKey,
       {
@@ -549,7 +576,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
    *
    * If asking for XFP, return object with xpub and the root fingerprint.
    */
-  parsePayload(payload: HDNodeResponse | HDNodeResponse[]) {
+  parsePayload(payload: TrezorHDNode | TrezorHDNode[]) {
     if (this.includeXFP) {
       return {
         ...this.extractKeyMaterial(payload),
@@ -566,14 +593,14 @@ export class TrezorExportHDNode extends TrezorInteraction {
 
   extractKeyMaterial(
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    payload: HDNodeResponse | HDNodeResponse[],
+    payload: TrezorHDNode | TrezorHDNode[],
   ): { xpub: string } | { publicKey: string } {
     throw new Error(
       "Override the `extractKeyMaterial` method on a subclass of TrezorInteraction.",
     );
   }
 
-  extractRootFingerprint(payload: HDNodeResponse[] | HDNodeResponse): string {
+  extractRootFingerprint(payload: TrezorHDNode[] | TrezorHDNode): string {
     const xfp = Array.isArray(payload)
       ? this._extractFingerprintFromBundle(payload)
       : this._extractFingerprintFromNode(payload);
@@ -585,7 +612,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
     return xfp;
   }
 
-  _extractFingerprintFromBundle(payload: HDNodeResponse[]): string | null {
+  _extractFingerprintFromBundle(payload: TrezorHDNode[]): string | null {
     const targetNode = this.findTargetNode(payload);
     const rootNode = payload.find(
       (node) => node.serializedPath === MULTISIG_ROOT,
@@ -596,7 +623,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
     return xfp || null;
   }
 
-  _extractFingerprintFromNode(payload: HDNodeResponse): string | null {
+  _extractFingerprintFromNode(payload: TrezorHDNode): string | null {
     if (payload.serializedPath === MULTISIG_ROOT) {
       return fingerprintToFixedLengthHex(payload.fingerprint);
     }
@@ -606,10 +633,10 @@ export class TrezorExportHDNode extends TrezorInteraction {
       : null;
   }
 
-  findTargetNode(payload: HDNodeResponse | HDNodeResponse[]): HDNodeResponse {
+  findTargetNode(payload: TrezorHDNode | TrezorHDNode[]): TrezorHDNode {
     const target = Array.isArray(payload)
       ? payload.find(
-        (node: HDNodeResponse) => node.serializedPath === this.bip32Path,
+        (node: TrezorHDNode) => node.serializedPath === this.bip32Path,
       )
       : payload.serializedPath === this.bip32Path && payload;
     if (!target) {
@@ -634,12 +661,8 @@ export class TrezorExportHDNode extends TrezorInteraction {
       bundle: [{ path: this.bip32Path }, { path: MULTISIG_ROOT }],
       coin: this.trezorCoin,
       crossChain: true,
-    } as BundledParams<GetPublicKey>;
-    const result = await method(params);
-    if (!result.success) {
-      throw new Error(result.payload.error);
-    }
-    return this.parsePayload(result.payload);
+    };
+    return this.parsePayload(await callTrezorConnect(method, params));
   }
 }
 
@@ -655,7 +678,7 @@ export class TrezorExportHDNode extends TrezorInteraction {
  * // "03..."
  */
 export class TrezorExportPublicKey extends TrezorExportHDNode {
-  extractKeyMaterial(payload: HDNodeResponse | HDNodeResponse[]): {
+  extractKeyMaterial(payload: TrezorHDNode | TrezorHDNode[]): {
     publicKey: string;
   } {
     const { publicKey } = this.findTargetNode(payload);
@@ -675,7 +698,7 @@ export class TrezorExportPublicKey extends TrezorExportHDNode {
  * // "xpub..."
  */
 export class TrezorExportExtendedPublicKey extends TrezorExportHDNode {
-  extractKeyMaterial(payload: HDNodeResponse | HDNodeResponse[]): {
+  extractKeyMaterial(payload: TrezorHDNode | TrezorHDNode[]): {
     xpub: string;
   } {
     const { xpub } = this.findTargetNode(payload);
@@ -784,7 +807,7 @@ export class TrezorSignMultisigTransaction extends TrezorInteraction {
     messages.push({
       state: ACTIVE,
       level: INFO,
-      text: `Confirm in the Trezor Connect window that you want to 'Sign ${this.network} transaction'.  You may be prompted to enter your PIN.`,
+      text: `Confirm in Trezor Suite that you want to sign the ${this.network} transaction. You may be prompted to enter your PIN.`,
       code: "trezor.connect.sign",
     });
 
@@ -834,7 +857,7 @@ export class TrezorSignMultisigTransaction extends TrezorInteraction {
   /**
    * See {@link https://github.com/trezor/connect/blob/v8/docs/methods/signTransaction.md}.
    */
-  connectParams() {
+  connectParams(): TrezorConnectParams {
     return [
       TrezorConnect.signTransaction,
       {
@@ -919,14 +942,14 @@ export class TrezorConfirmMultisigAddress extends TrezorInteraction {
       messages.push({
         state: ACTIVE,
         level: INFO,
-        text: `Confirm in the Trezor Connect window that you want to ‘Export multiple ${coinLabel} addresses’. You may be prompted to enter your PIN. You may also receive a warning about your selected BIP32 path.`,
+        text: `Confirm in Trezor Suite that you want to export multiple ${coinLabel} addresses. You may be prompted to enter your PIN. You may also receive a warning about your selected BIP32 path.`,
         code: "trezor.connect.confirm_address",
       });
     } else {
       messages.push({
         state: ACTIVE,
         level: INFO,
-        text: `Confirm in the Trezor Connect window that you want to 'Export ${coinLabel} address'.  You may be prompted to enter your PIN.`,
+        text: `Confirm in Trezor Suite that you want to export the ${coinLabel} address. You may be prompted to enter your PIN.`,
         code: "trezor.connect.confirm_address",
       });
     }
@@ -974,7 +997,7 @@ export class TrezorConfirmMultisigAddress extends TrezorInteraction {
   /**
    * See {@link https://github.com/trezor/connect/blob/v8/docs/methods/getAddress.md}.
    */
-  connectParams() {
+  connectParams(): TrezorConnectParams {
     if (this.publicKey) {
       return [
         TrezorConnect.getAddress,
@@ -1111,7 +1134,7 @@ export class TrezorSignMessage extends TrezorInteraction {
     messages.push({
       state: ACTIVE,
       level: INFO,
-      text: "Confirm in the Trezor Connect window that you want to 'Sign message'.  You may be prompted to enter your PIN.",
+      text: "Confirm in Trezor Suite that you want to sign the message. You may be prompted to enter your PIN.",
       code: "trezor.connect.sign",
     });
 
@@ -1125,7 +1148,7 @@ export class TrezorSignMessage extends TrezorInteraction {
     return messages;
   }
 
-  connectParams() {
+  connectParams(): TrezorConnectParams {
     return [
       TrezorConnect.signMessage,
       {
@@ -1151,7 +1174,7 @@ export class TrezorSignMessage extends TrezorInteraction {
   /**
    * Override the base class's run() so that cancellations and transport
    * failures surface as MessageSigningError (DeviceRejected /
-   * TransportError) rather than the raw `Error(result.payload.error)`
+   * TransportError) rather than the raw `Error(result.error.message)`
    * the base class would otherwise throw.
    */
   async run(): Promise<SignMessageResult> {
