@@ -82,7 +82,7 @@
     "@ledgerhq/hw-app-btc": "10.22.1",
     "@ledgerhq/hw-transport-u2f": "^5.34.0",
     "@ledgerhq/hw-transport-webusb": "6.29.8",
-    "@trezor/connect-web": "^9.6.0",
+    "@trezor/connect-web": "10.0.1",
     "bignumber.js": "^8.1.1",
     "bip322-js": "^3.0.0",
     "bitbox-api": "^0.10.0",

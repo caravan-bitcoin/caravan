@@ -34,7 +34,7 @@ function itHasStandardMessages(interactionBuilder) {
     ).toBe(true);
   });
 
-  it("has a message about the TrezorConnect popup and enabling popups", () => {
+  it("has a message about Trezor Suite and enabling popups", () => {
     expect(
       interactionBuilder().hasMessagesFor({
         state: ACTIVE,
@@ -52,19 +52,25 @@ function itThrowsAnErrorOnAnUnsuccessfulRequest(interactionBuilder) {
     interaction.connectParams = () => [
       () => ({
         success: false,
-        payload: { error: "foobar" },
+        error: { message: "foobar", code: "Failure_UnknownCode" },
       }),
       {},
     ];
-    try {
-      await interaction.run();
-    } catch (e: any) {
-      expect(e.message).toMatch(/foobar/i);
-    }
+    await expect(interaction.run()).rejects.toThrow(/foobar/i);
   });
 }
 
 describe("trezor", () => {
+  let initSpy;
+
+  beforeAll(() => {
+    initSpy = vi.spyOn(TrezorConnect, "init").mockResolvedValue();
+  });
+
+  afterAll(() => {
+    initSpy.mockRestore();
+  });
+
   describe("trezorCoin", () => {
     it("returns Trezor Connect coin shortcuts", () => {
       expect(trezorCoin(Network.MAINNET)).toBe("btc");
@@ -82,6 +88,48 @@ describe("trezor", () => {
 
     itHasStandardMessages(interactionBuilder);
     itThrowsAnErrorOnAnUnsuccessfulRequest(interactionBuilder);
+
+    it("preserves the TrezorConnect error code on unsuccessful requests", async () => {
+      const interaction = interactionBuilder();
+      interaction.connectParams = () => [
+        () => ({
+          success: false,
+          error: {
+            message: "Local network permission is missing.",
+            code: "Browser_LocalNetworkPermissionMissing",
+          },
+        }),
+        {},
+      ];
+      await expect(interaction.run()).rejects.toMatchObject({
+        message: "Local network permission is missing.",
+        code: "Browser_LocalNetworkPermissionMissing",
+      });
+    });
+
+    it("falls back to error code or default message when error message is missing", async () => {
+      const interactionWithEmptyMessage = interactionBuilder();
+      interactionWithEmptyMessage.connectParams = () => [
+        () => ({
+          success: false,
+          error: { message: "", code: "Device_FwException" },
+        }),
+        {},
+      ];
+      await expect(interactionWithEmptyMessage.run()).rejects.toMatchObject({
+        message: "Device_FwException",
+        code: "Device_FwException",
+      });
+
+      const interactionWithoutError = interactionBuilder();
+      interactionWithoutError.connectParams = () => [
+        () => ({ success: false }),
+        {},
+      ];
+      await expect(interactionWithoutError.run()).rejects.toThrow(
+        "TrezorConnect call failed",
+      );
+    });
 
     it("sets the default method to throw an error", async () => {
       try {
@@ -222,6 +270,8 @@ describe("trezor", () => {
       expect(
         interactionBuilder().parsePayload({
           publicKey: "foobar",
+          xpub: "",
+          fingerprint: 0,
           serializedPath: bip32Path,
         }),
       ).toEqual("foobar");
@@ -254,6 +304,8 @@ describe("trezor", () => {
       expect(
         interactionBuilder().parsePayload({
           xpub: "foobar",
+          publicKey: "",
+          fingerprint: 0,
           serializedPath: bip32Path,
         }),
       ).toEqual("foobar");
@@ -364,6 +416,53 @@ describe("trezor", () => {
       expect(
         interaction.parsePayload({ signatures: ["3003foobar01"] })
       ).toEqual(["3003foobar01"]);
+    });
+
+    it("includes deduplicated refTxs when inputs provide transactionHex", () => {
+      const tx = TEST_FIXTURES.transactions[0]; // TESTNET_P2SH
+      const duplicatedInput = { ...tx.inputs[0] };
+      const interaction = new TrezorSignMultisigTransaction({
+        ...tx,
+        inputs: [tx.inputs[0], duplicatedInput],
+        bip32Paths: [tx.bip32Paths[0], tx.bip32Paths[0]],
+      });
+      const [, params] = interaction.connectParams();
+      const refTxs = (params as any).refTxs;
+      expect(refTxs).toHaveLength(1);
+      expect(refTxs[0]).toMatchObject({
+        hash: tx.inputs[0].txid,
+        version: expect.any(Number),
+        lock_time: expect.any(Number),
+        inputs: expect.arrayContaining([
+          expect.objectContaining({
+            prev_hash: expect.stringMatching(/^[0-9a-f]{64}$/),
+            prev_index: expect.any(Number),
+            script_sig: expect.any(String),
+            sequence: expect.any(Number),
+          }),
+        ]),
+        bin_outputs: expect.arrayContaining([
+          expect.objectContaining({
+            amount: expect.any(Number),
+            script_pubkey: expect.any(String),
+          }),
+        ]),
+      });
+    });
+
+    it("omits refTxs when no input provides transactionHex", () => {
+      const tx = TEST_FIXTURES.transactions[0];
+      const inputsWithoutHex = tx.inputs.map((input) => {
+        const copy = { ...input };
+        Reflect.deleteProperty(copy, "transactionHex");
+        return copy;
+      });
+      const interaction = new TrezorSignMultisigTransaction({
+        ...tx,
+        inputs: inputsWithoutHex,
+      });
+      const [, params] = interaction.connectParams();
+      expect((params as any).refTxs).toBeUndefined();
     });
   });
 
@@ -532,7 +631,7 @@ describe("trezor", () => {
         .spyOn(TrezorConnect, "signMessage")
         .mockResolvedValueOnce({
           success: false,
-          payload: { error: errorText },
+          error: { message: errorText, code: "Failure_UnknownCode" },
         } as any);
       await expect(interaction.run()).rejects.toMatchObject({
         kind: expectedKind,
@@ -540,6 +639,121 @@ describe("trezor", () => {
       });
       signSpy.mockRestore();
     });
+  });
+});
+
+describe("TrezorConnect initialization", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function freshTrezorModule() {
+    vi.resetModules();
+    const { default: connect } = await import("@trezor/connect-web");
+    const initSpy = vi.spyOn(connect, "init").mockResolvedValue();
+    const trezor = await import("./trezor");
+    const createInteraction = () => {
+      const interaction = new trezor.TrezorInteraction({
+        network: Network.MAINNET,
+      });
+      interaction.connectParams = () => [
+        () => ({ success: true, payload: {} }),
+        {},
+      ];
+      return interaction;
+    };
+    return { initSpy, interaction: createInteraction(), createInteraction };
+  }
+
+  it("initializes TrezorConnect lazily, once, with the Caravan manifest", async () => {
+    const { initSpy, interaction } = await freshTrezorModule();
+    expect(initSpy).not.toHaveBeenCalled();
+
+    await interaction.run();
+    await interaction.run();
+
+    expect(initSpy).toHaveBeenCalledTimes(1);
+    expect(initSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        coreMode: "auto",
+        manifest: expect.objectContaining({ appName: "Caravan" }),
+      }),
+    );
+  });
+
+  it("deduplicates concurrent initialization calls", async () => {
+    const { initSpy, createInteraction } = await freshTrezorModule();
+    let resolveInit!: () => void;
+    initSpy.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveInit = resolve;
+        }),
+    );
+
+    const first = createInteraction().run();
+    const second = createInteraction().run();
+    expect(initSpy).toHaveBeenCalledTimes(1);
+
+    resolveInit();
+    await Promise.all([first, second]);
+    expect(initSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries with Suite Web only when local network access is blocked", async () => {
+    const { initSpy, interaction } = await freshTrezorModule();
+    initSpy
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Local network permission is missing."), {
+          code: "Browser_LocalNetworkPermissionMissing",
+        }),
+      )
+      .mockResolvedValueOnce();
+
+    await interaction.run();
+
+    expect(initSpy).toHaveBeenCalledTimes(2);
+    expect(initSpy.mock.calls[0][0]).toMatchObject({ coreMode: "auto" });
+    expect(initSpy.mock.calls[1][0]).toMatchObject({ coreMode: "suite-web" });
+  });
+
+  it("resets init state if the Suite Web fallback also fails", async () => {
+    const { initSpy, interaction } = await freshTrezorModule();
+    initSpy
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Local network permission is missing."), {
+          code: "Browser_LocalNetworkPermissionMissing",
+        }),
+      )
+      .mockRejectedValueOnce(new Error("Suite Web init failed"))
+      .mockResolvedValueOnce();
+
+    await expect(interaction.run()).rejects.toThrow("Suite Web init failed");
+    await interaction.run();
+
+    expect(initSpy).toHaveBeenCalledTimes(3);
+    expect(initSpy.mock.calls[0][0]).toMatchObject({ coreMode: "auto" });
+    expect(initSpy.mock.calls[1][0]).toMatchObject({ coreMode: "suite-web" });
+    expect(initSpy.mock.calls[2][0]).toMatchObject({ coreMode: "auto" });
+  });
+
+  it("throws other init errors and retries init on the next interaction", async () => {
+    const { initSpy, interaction } = await freshTrezorModule();
+    initSpy
+      .mockRejectedValueOnce(
+        Object.assign(new Error("Manifest not set."), {
+          code: "Init_ManifestMissing",
+        }),
+      )
+      .mockResolvedValueOnce();
+
+    await expect(interaction.run()).rejects.toMatchObject({
+      code: "Init_ManifestMissing",
+    });
+    await interaction.run();
+
+    expect(initSpy).toHaveBeenCalledTimes(2);
+    expect(initSpy.mock.calls[1][0]).toMatchObject({ coreMode: "auto" });
   });
 });
 
