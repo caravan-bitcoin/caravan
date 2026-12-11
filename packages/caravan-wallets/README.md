@@ -308,10 +308,13 @@ to Trezor Suite Web.
 
 Start the process that @caravan/wallets is running in with the `TREZOR_DEV`
 environment variable set to `true` (e.g. `TREZOR_DEV=true npm run start`).
-This makes Trezor interactions use the `regtest` coin and point signing at a
-local Blockbook instance (`TREZOR_BLOCKBOOK_URL`, defaulting to port 3035 on
-the current hostname). There is no longer a local Trezor Connect instance to
-configure: calls go through Trezor Suite as above.
+This makes Trezor interactions use the `regtest` coin. When inputs include
+`transactionHex` (such as from PSBTs containing `nonWitnessUtxo`),
+`TrezorSignMultisigTransaction` passes them as `refTxs` to
+`TrezorConnect.signTransaction`, so Trezor Suite does not need a Blockbook
+backend to fetch previous transactions. There is no longer a local Trezor
+Connect or Blockbook instance to configure: calls go through Trezor Suite
+as above.
 
 ### DirectInteraction classes
 

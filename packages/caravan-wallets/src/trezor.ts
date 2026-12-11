@@ -46,7 +46,7 @@ import type { SignMessageResult } from "@caravan/messages";
 import { translatePSBT } from "@caravan/psbt";
 import TrezorConnectDefault from "@trezor/connect-web";
 import { BigNumber } from "bignumber.js";
-import { ECPair, payments, Payment } from "bitcoinjs-lib";
+import { ECPair, payments, Payment, Transaction } from "bitcoinjs-lib";
 
 import { MULTISIG_ROOT } from "./constants";
 import { assertSignatureVerifies, wrapSdkError } from "./errors";
@@ -119,17 +119,6 @@ export const TREZOR_PUSH_AND_HOLD_BUTTON = "trezor_push_and_hold_button";
 
 // eslint-disable-next-line no-process-env
 const env_variables = { ...process.env }; // Accessing directly does not appear to work, let's make a copy
-
-const ENV_TREZOR_BLOCKBOOK_URL =
-  env_variables.TREZOR_BLOCKBOOK_URL ||
-  env_variables.REACT_APP_TREZOR_BLOCKBOOK_URL ||
-  env_variables.VITE_TREZOR_BLOCKBOOK_URL;
-
-const TREZOR_BLOCKBOOK_URL =
-  ENV_TREZOR_BLOCKBOOK_URL ||
-  (typeof window === "undefined"
-    ? ""
-    : `http://${window?.location.hostname}:3035/`);
 
 const TREZOR_DEV =
   env_variables.TREZOR_DEV ||
@@ -324,17 +313,6 @@ export class TrezorInteraction extends DirectKeystoreInteraction {
 
     if (typeof method !== "function") {
       throw new Error("TrezorConnect method is not a function");
-    }
-
-    if (TREZOR_DEV && method === TrezorConnect.signTransaction) {
-      await initTrezorConnect();
-      await TrezorConnect.blockchainSetCustomBackend({
-        coin: "regtest",
-        blockchainLink: {
-          type: "blockbook",
-          url: [TREZOR_BLOCKBOOK_URL],
-        },
-      });
     }
 
     return this.parsePayload(await callTrezorConnect(method, params));
@@ -858,6 +836,7 @@ export class TrezorSignMultisigTransaction extends TrezorInteraction {
    * See {@link https://github.com/trezor/connect/blob/v8/docs/methods/signTransaction.md}.
    */
   connectParams(): TrezorConnectParams {
+    const refTxs = trezorRefTxs(this.inputs);
     return [
       TrezorConnect.signTransaction,
       {
@@ -866,6 +845,7 @@ export class TrezorSignMultisigTransaction extends TrezorInteraction {
         ),
         outputs: this.outputs.map((output) => trezorOutput(output)),
         coin: this.trezorCoin,
+        ...(refTxs.length > 0 && { refTxs }),
       },
     ];
   }
@@ -1242,5 +1222,37 @@ function trezorOutput(output) {
     amount: new BigNumber(output.amountSats).toFixed(0),
     address: output.address,
     script_type: "PAYTOADDRESS",
+  };
+}
+
+function trezorRefTxs(inputs: any[]) {
+  const seen = new Set<string>();
+  const refTxs: ReturnType<typeof trezorRefTx>[] = [];
+  for (const input of inputs) {
+    if (!input?.transactionHex) continue;
+    const refTx = trezorRefTx(input.transactionHex);
+    if (seen.has(refTx.hash)) continue;
+    seen.add(refTx.hash);
+    refTxs.push(refTx);
+  }
+  return refTxs;
+}
+
+function trezorRefTx(transactionHex: string) {
+  const tx = Transaction.fromHex(transactionHex);
+  return {
+    hash: tx.getId(),
+    version: tx.version,
+    inputs: tx.ins.map((input) => ({
+      prev_hash: Buffer.from(input.hash).reverse().toString("hex"),
+      prev_index: input.index,
+      script_sig: input.script.toString("hex"),
+      sequence: input.sequence,
+    })),
+    bin_outputs: tx.outs.map((output) => ({
+      amount: output.value,
+      script_pubkey: output.script.toString("hex"),
+    })),
+    lock_time: tx.locktime,
   };
 }

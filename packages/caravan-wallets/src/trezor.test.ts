@@ -417,6 +417,53 @@ describe("trezor", () => {
         interaction.parsePayload({ signatures: ["3003foobar01"] })
       ).toEqual(["3003foobar01"]);
     });
+
+    it("includes deduplicated refTxs when inputs provide transactionHex", () => {
+      const tx = TEST_FIXTURES.transactions[0]; // TESTNET_P2SH
+      const duplicatedInput = { ...tx.inputs[0] };
+      const interaction = new TrezorSignMultisigTransaction({
+        ...tx,
+        inputs: [tx.inputs[0], duplicatedInput],
+        bip32Paths: [tx.bip32Paths[0], tx.bip32Paths[0]],
+      });
+      const [, params] = interaction.connectParams();
+      const refTxs = (params as any).refTxs;
+      expect(refTxs).toHaveLength(1);
+      expect(refTxs[0]).toMatchObject({
+        hash: tx.inputs[0].txid,
+        version: expect.any(Number),
+        lock_time: expect.any(Number),
+        inputs: expect.arrayContaining([
+          expect.objectContaining({
+            prev_hash: expect.stringMatching(/^[0-9a-f]{64}$/),
+            prev_index: expect.any(Number),
+            script_sig: expect.any(String),
+            sequence: expect.any(Number),
+          }),
+        ]),
+        bin_outputs: expect.arrayContaining([
+          expect.objectContaining({
+            amount: expect.any(Number),
+            script_pubkey: expect.any(String),
+          }),
+        ]),
+      });
+    });
+
+    it("omits refTxs when no input provides transactionHex", () => {
+      const tx = TEST_FIXTURES.transactions[0];
+      const inputsWithoutHex = tx.inputs.map((input) => {
+        const copy = { ...input };
+        Reflect.deleteProperty(copy, "transactionHex");
+        return copy;
+      });
+      const interaction = new TrezorSignMultisigTransaction({
+        ...tx,
+        inputs: inputsWithoutHex,
+      });
+      const [, params] = interaction.connectParams();
+      expect((params as any).refTxs).toBeUndefined();
+    });
   });
 
   describe("TrezorConfirmMultisigAddress", () => {
